@@ -12,7 +12,7 @@ import {getFirestore,FieldValue,Timestamp} from 'firebase-admin/firestore';
 import {getMessaging} from 'firebase-admin/messaging';
 import {onCall,HttpsError} from 'firebase-functions/v2/https';
 import {validatePlayerDetails,validCode,validMatchID,makeCode} from './players.js';
-import {boardNickname} from './nicknames.js';
+import {boardNickname,cleanNickname,nicknameKey} from './nicknames.js';
 import {tableRules,tableSettings,tableTuning,chooseStake,deal,paint,checkPlay,nextSeat,readAsked,tally,kickSeat,maxSeats,discoverable,joinable}
   from './table.js';
 import {dictionaryVersion,withLists,listsFor} from './dictionary.js';
@@ -21,11 +21,12 @@ import {botRules,validLevel,thinkMs,findMove,isBotTable,botSeat,botReveal} from 
 import {tableLeaseMs,visibleRoom,expiredSeat,finishTable} from './tableLifecycle.js';
 import {onlineByLease,onlinePlayers} from './presence.js';
 import {submittedLook,lookEntry} from './look.js';
+import {recordAchievements} from './achievementsStore.js';
 import {randomRules,answers,validSlot,validInvite,ineligible,afterSent,afterAccepted,settledRow,pendingRows,freeSeats,
   retryable,shuffled,optOut} from './randomInvites.js';
 
 const actions=['create','join','settings','ready','start','draft','play','draw','timeout','leave','away','back','again',
-  'presence','friendPresence',
+  'presence','friendPresence','findFriends',
   'ask','vote','settle','requestFriend','answerFriendRequest','removeFriend','inviteFriend','addBot','removeBot','botLevel','kick',
   'browseLobby','lobbyPresence','joinPublic','tablePulse',
   'inviteRandom','answerRandom','randomSetting','gamesToday'];
@@ -57,6 +58,9 @@ export const inboxOf=playerKey=>createHash('sha256').update(`table-inbox:${playe
 const playerKeepMs=365*24*60*60_000;
 const inviteRules={perMinute:10,kept:10};
 const friendRules={perMinute:10,kept:20};
+const friendSearchLimit=20;
+const validPlayerKey=key=>typeof key==='string' && /^[0-9a-f]{64}$/.test(key);
+const publicPlayerId=key=>createHash('sha256').update(key).digest('hex');
 const presenceLeaseMs=45_000;
 const lobbyRoomsLimit=40;
 const lobbyVisitorsLimit=40;
@@ -110,6 +114,8 @@ async function tuningFor(db,env) {
 
 function seat(id,details,now,managed=false) {
   return {id,nickname:details.nickname,platform:details.platform,appVersion:details.appVersion,joinedMs:now,
+    // The player's card (the game's ACHIEVEMENTS.md, 6.1); null for an iPhone build from before it.
+    profile:details.profile ?? null,
     // What the player wears, for the lobby's list (README.md, "Public players lobby"); builds before it send none.
     ...(details.look ? {look:details.look} : {}),
     count:0,opened:false,ready:false,left:false,away:false,missed:0,score:null,value:null,
@@ -119,27 +125,36 @@ function seat(id,details,now,managed=false) {
 // 512 MiB: the bots' move finder indexes the dictionary by its letters once per instance (about 40 MB more).
 export const table=onCall({region:'europe-west1',maxInstances:10,memory:'512MiB'},async request=>{
   const data=request.data;
-  if(typeof data?.playerKey!=='string' || !/^[0-9a-f]{64}$/.test(data.playerKey))
+  if(!validPlayerKey(data?.playerKey))
     throw new HttpsError('invalid-argument','Invalid player');
   if(!['development','production'].includes(data?.environment))throw new HttpsError('invalid-argument','Invalid environment');
   if(!actions.includes(data.action))throw new HttpsError('invalid-argument','Invalid action');
   const env=data.environment;
-  const player=createHash('sha256').update(data.playerKey).digest('hex');
+  const player=publicPlayerId(data.playerKey);
+  // On iOS the score boards and achievement card share a key, while the inbox follows this device.
+  // The first friend discovery clients may send only boardKey.
+  const profileKey=[data.profileKey,data.boardKey].find(validPlayerKey);
+  const boardId=profileKey ? publicPlayerId(profileKey) : player;
   const db=getFirestore();
   const root=db.collection('tables').doc(env);
   const games=root.collection('games');
+  // The card a game is credited to (the game's ACHIEVEMENTS.md, 6.1): an iPhone plays under its device key and sends
+  // its board key as `profileKey`; an Android's board key is its device key. Older iPhones send none.
+  const profileOf=platform=>profileKey || platform==='android' ? boardId : null;
   const details=async()=>{
     let me;
     try { me=validatePlayerDetails(data); } catch(e) { throw new HttpsError('invalid-argument',e.message); }
     const look=submittedLook(data.look);
-    return {...me,nickname:await boardNickname(env,player,me.nickname),...(look ? {look} : {})};
+    return {...me,profile:profileOf(me.platform),nickname:await boardNickname(env,boardId,me.nickname),
+      ...(look ? {look} : {})};
   };
   const gameRef=()=>{
     if(!validMatchID(data.gameId))throw new HttpsError('invalid-argument','Invalid table');
     return games.doc(data.gameId);
   };
   const reply=result=>({ok:true,serverNow:Date.now(),...result});
-  const playerRef=id=>root.collection('players').doc(id);
+  const players=root.collection('players');
+  const playerRef=id=>players.doc(id);
   // Only clients that understand the table lease opt into the single-active-table contract. Older releases keep
   // their existing create/join behavior until the new apps ship.
   const managed=data.managed===true;
@@ -161,10 +176,10 @@ export const table=onCall({region:'europe-west1',maxInstances:10,memory:'512MiB'
     tx.set(ref,{activeGameId:targetId,activeGameUntilMs:now+tableLeaseMs},{merge:true});
   }
   // This phone's inbox address, kept for its friends' invitations.
-  const register=async me=>{
-    await playerRef(player).set({inbox:inboxOf(data.playerKey),nickname:me.nickname,platform:me.platform,seenMs:Date.now(),
-      expireAt:Timestamp.fromMillis(Date.now()+playerKeepMs)},{merge:true});
-  };
+  const playerRegistration=(me,now)=>({inbox:inboxOf(data.playerKey),nickname:me.nickname,nicknameKey:nicknameKey(me.nickname),
+    platform:me.platform,seenMs:now,expireAt:Timestamp.fromMillis(now+playerKeepMs),
+    ...(me.profile ? {profile:me.profile} : {})});
+  const register=me=>playerRef(player).set(playerRegistration(me,Date.now()),{merge:true});
   // The dictionary for this request: the built list with StageAdmin's allow and deny lists on top.
   let wordCheck=null;
   const isWord=async()=>wordCheck ??= withLists(await listsFor(db,env));
@@ -172,12 +187,39 @@ export const table=onCall({region:'europe-west1',maxInstances:10,memory:'512MiB'
   let tallied=newTally();
   const count=(path,n=1)=>tallied.add(path,n);
   const statsRef=()=>db.collection('tableStats').doc(env).collection('days').doc(statsDay());
+  // Tables this call finished (filled by finish(), per attempt): credited to the players' cards once it has committed.
+  let ending=[];
+  const loadedRefs=new WeakMap();
   const runTx=fn=>db.runTransaction(async tx=>{
     tallied=newTally();
+    ending=[];
     const result=await fn(tx);
     if(tallied.size)tx.set(statsRef(),{day:statsDay(),updatedMs:Date.now(),...tallied.update(n=>FieldValue.increment(n))},{merge:true});
     return result;
+  }).then(async result=>{
+    for(const ref of ending.splice(0))await creditTable(ref);
+    return result;
   });
+  // A finished game with at least two people: once, whichever call ended it, each person's win, or game played to the
+  // end, goes on their card, and what they earned is written on the table for their phone to show (ACHIEVEMENTS.md 3.7).
+  async function creditTable(ref) {
+    try {
+      const game=await db.runTransaction(async tx=>{
+        const doc=await tx.get(ref);
+        if(!doc.exists || doc.get('state')!=='finished' || doc.get('achievementsCredited'))return null;
+        tx.update(ref,{achievementsCredited:true});
+        return doc.data();
+      });
+      if(!game || game.seats.filter(s=>!s.bot).length<2)return;
+      const earned={};
+      for(const [i,s] of game.seats.entries()) {
+        if(s.bot || !s.profile)continue;
+        const list=await recordAchievements(env,s.profile,[{type:'table',won:game.result?.winner===i,left:s.left===true}]);
+        if(list.length)earned[s.id]=list;
+      }
+      if(Object.keys(earned).length)await ref.update({achievements:earned});
+    } catch(e) { console.error('table: achievements failed',e); }
+  }
   const refuse=(code,message=code)=>{ throw new HttpsError(stale.includes(code) ? 'failed-precondition' : 'invalid-argument',message); };
   // Diamonds live on the phones (the game's DIAMONDS.md), so each call says what its player has. A table with a price
   // takes only players whose balance covers it; an app from before prices sends none and is told to update.
@@ -193,6 +235,7 @@ export const table=onCall({region:'europe-west1',maxInstances:10,memory:'512MiB'
     const doc=await tx.get(ref);
     if(!doc.exists)throw new HttpsError('not-found','No such table');
     const game=doc.data();
+    loadedRefs.set(game,ref);
     const privateRef=ref.collection('private').doc('state');
     const secret=(await tx.get(privateRef)).data() ?? {pool:[],handIds:[]};
     let handDocs=[];
@@ -249,6 +292,8 @@ export const table=onCall({region:'europe-west1',maxInstances:10,memory:'512MiB'
   }
   function finish(game,hands,winner,reason,now) {
     finishTable(game,hands,winner,reason,now,count);
+    const ref=loadedRefs.get(game);
+    if(ref && !ending.includes(ref))ending.push(ref);
   }
   // Ends the table if fewer than two are still in, or no human is; true if it did. With only bots left, the
   // lowest hand among them is the winner, and the humans (all gone) forfeit.
@@ -452,12 +497,14 @@ export const table=onCall({region:'europe-west1',maxInstances:10,memory:'512MiB'
       status:status(game),
     }));
     const activeVisitors=visitorsPage.docs.filter(doc=>doc.id!==player).slice(0,lobbyVisitorsLimit);
-    const people=new Map(activeVisitors.map(doc=>[doc.id,{nickname:doc.get('lobbyNickname') ?? 'שחקן',busy:false,
-      ...lookEntry(doc.get('lobbyLook'))}]));
+    // `profile`: whose card a tap opens (the game's ACHIEVEMENTS.md, 4.2); null for an iPhone build from before it.
+    const people=new Map(activeVisitors.map(doc=>[doc.id,{id:doc.id,profile:doc.get('lobbyProfile') ?? null,
+      nickname:doc.get('lobbyNickname') ?? 'שחקן',busy:false,...lookEntry(doc.get('lobbyLook'))}]));
     // A seat in a public room is busy even before the game starts: its host is no longer browsing.
     for(const game of visible) {
       for(const seat of game.seats.filter(seat=>!seat.bot && !seat.left && seat.id!==player))
-        people.set(seat.id,{nickname:seat.nickname,busy:true,roomId:game.id,...lookEntry(seat.look)});
+        people.set(seat.id,{id:seat.id,profile:seat.profile ?? null,nickname:seat.nickname,busy:true,roomId:game.id,
+          ...lookEntry(seat.look)});
     }
     const players=[...people.values()].sort((a,b)=>Number(a.busy)-Number(b.busy) ||
       a.nickname.localeCompare(b.nickname,'he'));
@@ -480,7 +527,7 @@ export const table=onCall({region:'europe-west1',maxInstances:10,memory:'512MiB'
       if(data.mode==='open') {
         if(closed.includes(data.session))return {online:false};
         tx.set(ref,{lobbySession:data.session,lobbyUntilMs:now+presenceLeaseMs,
-          lobbyNickname:me.nickname,...(me.look ? {lobbyLook:me.look} : {}),
+          lobbyNickname:me.nickname,...(me.look ? {lobbyLook:me.look} : {}),lobbyProfile:me.profile ?? null,
           expireAt:Timestamp.fromMillis(now+playerKeepMs)},{merge:true});
         return {online:true};
       }
@@ -510,9 +557,11 @@ export const table=onCall({region:'europe-west1',maxInstances:10,memory:'512MiB'
     // older apps send none of it and are never invited (README.md, "Random invitations").
     const random=Number.isInteger(data.randomInvites) && data.randomInvites>=randomRules.version
       ? {randomVersion:data.randomInvites,randomBusy:data.busy===true,...(balance===undefined ? {} : {balance})} : {};
-    if(data.mode==='open') {
+    if(data.mode==='open' || (data.mode==='pulse' && data.nickname!==undefined)) {
       try { me=validatePlayerDetails(data); }
       catch(e) { throw new HttpsError('invalid-argument',e.message); }
+      me.nickname=await boardNickname(env,boardId,me.nickname);
+      me.profile=profileOf(me.platform);
     }
     return reply(await runTx(async tx=>{
       const old=await tx.get(ref);
@@ -520,9 +569,7 @@ export const table=onCall({region:'europe-west1',maxInstances:10,memory:'512MiB'
       const closed=old.get('closedSessions') ?? [];
       if(data.mode==='open') {
         if(closed.includes(data.session))return {online:false};
-        tx.set(ref,{inbox:inboxOf(data.playerKey),nickname:me.nickname,platform:me.platform,
-          seenMs:now,expireAt:Timestamp.fromMillis(now+playerKeepMs),
-          presenceSession:data.session,onlineUntilMs:now+presenceLeaseMs,...random},{merge:true});
+        tx.set(ref,{...playerRegistration(me,now),presenceSession:data.session,onlineUntilMs:now+presenceLeaseMs,...random},{merge:true});
         return {online:true,random:optOut(old.data(),now)};
       }
       if(data.mode==='close') {
@@ -535,9 +582,49 @@ export const table=onCall({region:'europe-west1',maxInstances:10,memory:'512MiB'
       }
       if(old.get('presenceSession')!==data.session || closed.includes(data.session))
         return {online:false};
-      tx.update(ref,{onlineUntilMs:now+presenceLeaseMs,...random});
+      tx.update(ref,{...(me ? playerRegistration(me,now) : {}),onlineUntilMs:now+presenceLeaseMs,...random});
       return {online:true};
     }));
+  }
+
+  case 'findFriends': {
+    const discoverable=doc=>doc.id!==player && doc.get('profile')!==boardId &&
+      !!doc.get('inbox') && !!doc.get('nickname');
+    const result=doc=>({id:doc.id,nickname:doc.get('nickname')});
+    const relationships=async()=>{
+      const inbox=await root.collection('inboxes').doc(inboxOf(data.playerKey)).get();
+      return new Set([...(inbox.get('friends') ?? []).map(friend=>friend.id),
+        ...(inbox.get('outgoingRequests') ?? []).map(request=>request.toId),
+        ...(inbox.get('friendRequests') ?? []).map(request=>request.fromId)]);
+    };
+    const preferred=(docs,related)=>docs.sort((a,b)=>Number(related.has(b.id))-Number(related.has(a.id)) ||
+      (b.get('seenMs') ?? 0)-(a.get('seenMs') ?? 0))[0];
+    if(data.boardId!==undefined) {
+      if(!validPlayerKey(data.boardId))throw new HttpsError('invalid-argument','Invalid leaderboard player');
+      if(data.boardId===player || data.boardId===boardId)return reply({players:[]});
+      const direct=await playerRef(data.boardId).get();
+      if(discoverable(direct))return reply({players:[result(direct)]});
+
+      const linked=await players.where('profile','==',data.boardId).get();
+      const devices=linked.docs.filter(discoverable);
+      const match=devices.length>1 ? preferred(devices,await relationships()) : devices[0];
+      return reply({players:match ? [result(match)] : []});
+    }
+
+    const query=typeof data.query==='string' ? data.query.trim().replace(/\s+/g,' ') : '';
+    if(!query || cleanNickname(query)!==query)throw new HttpsError('invalid-argument','Invalid nickname');
+    const prefix=(field,value)=>players.orderBy(field).startAt(value).endAt(`${value}\uf8ff`).limit(friendSearchLimit+1).get();
+    // Older registrations already have the original nickname. Use it until they next open the app.
+    const [normalized,legacy]=await Promise.all([prefix('nicknameKey',nicknameKey(query)),prefix('nickname',query)]);
+    const devices=new Map([...normalized.docs,...legacy.docs].filter(discoverable).map(doc=>[doc.id,doc]));
+    const accounts=new Map();
+    for(const doc of devices.values()) {
+      const account=doc.get('profile') ?? doc.id;
+      if(!accounts.has(account))accounts.set(account,[]);
+      accounts.get(account).push(doc);
+    }
+    const related=devices.size>accounts.size ? await relationships() : new Set();
+    return reply({players:[...accounts.values()].slice(0,friendSearchLimit).map(docs=>result(preferred(docs,related)))});
   }
 
   case 'friendPresence': {
@@ -547,7 +634,9 @@ export const table=onCall({region:'europe-west1',maxInstances:10,memory:'512MiB'
     const unique=[...new Set(ids)].filter(id=>id!==player);
     const docs=unique.length ? await db.getAll(...unique.map(playerRef)) : [];
     const now=Date.now();
-    return reply({online:docs.filter(doc=>onlineByLease(doc.data(),now)).map(doc=>doc.id)});
+    // `profiles`: each friend's card, when their app has said (the game's ACHIEVEMENTS.md, 4.2).
+    const profiles=Object.fromEntries(docs.filter(doc=>typeof doc.get('profile')==='string').map(doc=>[doc.id,doc.get('profile')]));
+    return reply({online:docs.filter(doc=>onlineByLease(doc.data(),now)).map(doc=>doc.id),profiles});
   }
 
   // New clients renew only the table they actually have on screen. An old client has no leaseManaged seat;
@@ -956,27 +1045,33 @@ export const table=onCall({region:'europe-west1',maxInstances:10,memory:'512MiB'
     }));
   }
 
-  // A player met at a table asks to be friends. Both sides' inboxes are the source of truth; a local button press
+  // A player found at a table or through discovery asks to be friends. Both inboxes are the source of truth; a button press
   // never grants permission to invite. Requests and accepted friendships stay in the inbox until answered or removed.
   case 'requestFriend': {
+    const friend=data.friend;
+    if(!validPlayerKey(friend) || friend===player || friend===boardId)
+      throw new HttpsError('invalid-argument','Invalid friend');
     const me=await details();
     await register(me);
-    const friend=data.friend;
-    if(typeof friend!=='string' || !/^[0-9a-f]{64}$/.test(friend) || friend===player)
-      throw new HttpsError('invalid-argument','Invalid friend');
     const result=await runTx(async tx=>{
       const now=Date.now();
-      const t=await load(tx,gameRef());
-      mine(t);
-      const target=t.game.seats.find(s=>s.id===friend && !s.bot);
-      if(!target)throw new HttpsError('permission-denied','Friend must be a player at this table');
+      if(data.directory!==true) {
+        const t=await load(tx,gameRef());
+        mine(t);
+        if(!t.game.seats.some(s=>s.id===friend && !s.bot))
+          throw new HttpsError('permission-denied','Friend must be a player at this table');
+      }
       const mineRef=root.collection('inboxes').doc(inboxOf(data.playerKey));
       const targetDoc=await tx.get(playerRef(friend));
       if(!targetDoc.exists || !targetDoc.get('inbox'))throw new HttpsError('not-found','unknown-friend');
+      if(data.directory===true && targetDoc.get('profile')===boardId)
+        throw new HttpsError('invalid-argument','Invalid friend');
       const theirsRef=root.collection('inboxes').doc(targetDoc.get('inbox'));
       const [mineDoc,theirsDoc,meDoc]=await tx.getAll(mineRef,theirsRef,playerRef(player));
       if((mineDoc.get('friends') ?? []).some(f=>f.id===friend))return {sent:true,notify:false};
       if((mineDoc.get('outgoingRequests') ?? []).some(r=>r.toId===friend))return {sent:true,notify:false};
+      if(data.directory===true && (mineDoc.get('friendRequests') ?? []).some(r=>r.fromId===friend))
+        return {sent:false,notify:false};
       const recent=(meDoc.get('friendRequestsSent') ?? []).filter(ms=>ms>now-60_000);
       if(recent.length>=friendRules.perMinute)throw new HttpsError('resource-exhausted','too-many');
       const pending=(theirsDoc.get('friendRequests') ?? []).filter(r=>r.fromId!==player);
@@ -990,7 +1085,7 @@ export const table=onCall({region:'europe-west1',maxInstances:10,memory:'512MiB'
     });
     if(result.notify)await sendSocialPush(db,env,friend,'table_friend_request','בקשת חברות ברמילים',
       `${me.nickname} רוצה להוסיף אותך לחברים`,result.id,null,7*24*60*60);
-    return reply({sent:true});
+    return reply({sent:result.sent});
   }
 
   case 'answerFriendRequest': {

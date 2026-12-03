@@ -59,7 +59,8 @@ test('public discovery, visitor leases and room visibility follow the waiting ro
   assert.equal(JSON.stringify(room).includes(made.code),false,'browse reveals no invite code');
   assert.ok(browse.visitors.includes('אורח'));
   assert.deepEqual(browse.players.find(p=>p.nickname==='מארח'),
-    {nickname:'מארח',busy:true,roomId:made.gameId},'a public waiting host appears busy to other browsers');
+    {id:id(host.playerKey),profile:null,nickname:'מארח',busy:true,roomId:made.gameId},
+    'a public waiting host appears busy to other browsers');
   await table(guest,'lobbyPresence',{mode:'close',session:guestSession});
   await table(guest,'lobbyPresence',{mode:'pulse',session:guestSession});
   assert.equal((await table(watcher,'browseLobby')).visitors.includes('אורח'),false);
@@ -444,6 +445,63 @@ test('friends: approval is mutual, decline grants nothing, and only approved fri
   await fails(table(a,'inviteFriend',{gameId:made.gameId,friend:bId}),'permission-denied','not-friends');
   const g=await game(made.gameId);
   assert.ok(g.expireAt,'a table carries its expiry');
+});
+
+test('friends: nickname and leaderboard discovery use the existing inbox without opening a table',async()=>{
+  const sender=player(lobbyKey('friend directory sender'),'Mika Sender');
+  const recipient=player(lobbyKey('friend directory recipient'),'Mika Recipient');
+  const otherDevice=player(lobbyKey('friend directory second device'),'Mika Recipient');
+  const legacy=player(lobbyKey('legacy friend directory recipient'),'מיקה ותיקה');
+  const android={...player(lobbyKey('android friend directory recipient'),'Mika Android'),platform:'android'};
+  const boardKey=lobbyKey('friend directory icloud');
+  const legacyProfile=id(lobbyKey('legacy friend directory icloud'));
+  const senderId=id(sender.playerKey), recipientId=id(recipient.playerKey), androidId=id(android.playerKey);
+  const legacyId=id(legacy.playerKey);
+  const mine=async who=>(await db.doc(`tables/${env}/inboxes/${inboxOf(who.playerKey)}`).get()).data() ?? {};
+  const register=(who,extra={})=>table(who,'presence',{mode:'open',session:'a'.repeat(32),...extra});
+  await register(sender);
+  await register(recipient,{profileKey:boardKey});
+  await register(android);
+  await db.doc(`tables/${env}/players/${legacyId}`).set({
+    nickname:legacy.nickname,inbox:inboxOf(legacy.playerKey),profile:legacyProfile
+  });
+
+  const results=(await table(sender,'findFriends',{query:'mIKA'})).players;
+  assert.deepEqual(results,[{id:androidId,nickname:android.nickname},{id:recipientId,nickname:recipient.nickname}]);
+  assert.deepEqual((await table(sender,'findFriends',{query:'מיקה'})).players,[{id:legacyId,nickname:legacy.nickname}]);
+  assert.deepEqual((await table(sender,'findFriends',{boardId:legacyProfile})).players,[{id:legacyId,nickname:legacy.nickname}]);
+  assert.deepEqual((await table(sender,'findFriends',{boardId:id(boardKey)})).players,[{id:recipientId,nickname:recipient.nickname}]);
+  assert.deepEqual((await table(sender,'findFriends',{boardId:androidId})).players,[{id:androidId,nickname:android.nickname}]);
+  assert.deepEqual((await table(sender,'findFriends',{boardId:senderId})).players,[]);
+  assert.deepEqual((await table(sender,'findFriends',{boardId:id(lobbyKey('unregistered friend'))})).players,[]);
+  assert.deepEqual((await table(recipient,'findFriends',{boardId:recipientId,boardKey})).players,[]);
+  await fails(table(sender,'findFriends',{query:'   '}),'invalid-argument');
+  await fails(table(sender,'requestFriend',{directory:true,friend:senderId}),'invalid-argument');
+  await fails(table(sender,'requestFriend',{directory:true,friend:id(lobbyKey('unregistered friend'))}),'not-found');
+  await fails(table(sender,'requestFriend',{friend:recipientId}),'invalid-argument','Invalid table');
+
+  await Promise.all([1,2].map(()=>table(sender,'requestFriend',{directory:true,friend:recipientId})));
+  const requests=(await mine(recipient)).friendRequests;
+  assert.equal(requests.length,1);
+  assert.equal(requests[0].fromId,senderId);
+  assert.deepEqual((await mine(sender)).outgoingRequests.map(request=>request.toId),[recipientId]);
+  assert.equal((await table(recipient,'requestFriend',{directory:true,friend:senderId,boardKey})).sent,false);
+  assert.deepEqual((await mine(sender)).friendRequests ?? [],[]);
+  await table(recipient,'answerFriendRequest',{requestId:requests[0].id,answer:'accept'});
+  assert.equal((await mine(sender)).friends[0].id,recipientId);
+  assert.equal((await mine(recipient)).friends[0].id,senderId);
+  assert.deepEqual((await mine(sender)).outgoingRequests,[]);
+
+  await register(otherDevice,{boardKey});
+  assert.deepEqual((await table(sender,'findFriends',{boardId:id(boardKey)})).players,[{id:recipientId,nickname:recipient.nickname}]);
+  assert.deepEqual((await table(sender,'findFriends',{query:'mika recipient'})).players,[{id:recipientId,nickname:recipient.nickname}]);
+  assert.deepEqual((await table(recipient,'findFriends',{query:'mika recipient',boardKey})).players,[]);
+  await fails(table(recipient,'requestFriend',{directory:true,friend:id(otherDevice.playerKey),boardKey}),'invalid-argument');
+
+  const renamed={...android,nickname:'Renamed Mika'};
+  await table(renamed,'presence',{mode:'pulse',session:'a'.repeat(32)});
+  assert.deepEqual((await table(sender,'findFriends',{query:'renamed'})).players,[{id:androidId,nickname:renamed.nickname}]);
+  assert.equal((await table(sender,'findFriends',{query:'mika'})).players.some(result=>result.id===androidId),false);
 });
 
 test('friends: presence follows the foreground session and expires without a close',async()=>{
