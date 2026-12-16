@@ -821,3 +821,22 @@ test('random invitations: who is asked, the host\'s rows, answers, limits and th
     [4,1,1,1,1,2,1,1]);
   assert.equal(typeof (await table(host,'gamesToday')).games,'number');
 });
+
+test('looks: friend search, friends and public rooms carry what each player wears',async()=>{
+  const owl=player(lobbyKey('look owl'),'Owl Look');
+  const plain=player(lobbyKey('look plain'),'Plain Look');
+  const owlId=id(owl.playerKey);
+  const register=(who,extra={})=>table(who,'presence',{mode:'open',session:'b'.repeat(32),...extra});
+  await register(owl,{look:{badge:'badge-owl',nameColor:'name-sea'}});
+  await register(plain);
+  const found=(await table(plain,'findFriends',{query:'Owl Look'})).players;
+  assert.deepEqual(found,[{id:owlId,nickname:owl.nickname,badge:'badge-owl',nameColor:'name-sea'}]);
+  const presence=await table(plain,'friendPresence',{friends:[owlId,id(plain.playerKey)]});
+  assert.deepEqual(presence.looks,{[owlId]:{badge:'badge-owl',nameColor:'name-sea'}});
+  // Taking a look off clears it; a build that sends none keeps it.
+  await register(owl,{look:{badge:null,nameColor:'name-sea'}});
+  assert.deepEqual((await table(plain,'findFriends',{query:'Owl Look'})).players[0],
+    {id:owlId,nickname:owl.nickname,nameColor:'name-sea'});
+  await register(owl);
+  assert.equal((await table(plain,'findFriends',{query:'Owl Look'})).players[0].nameColor,'name-sea');
+});

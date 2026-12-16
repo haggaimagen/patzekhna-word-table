@@ -176,9 +176,13 @@ export const table=onCall({region:'europe-west1',maxInstances:10,memory:'512MiB'
     tx.set(ref,{activeGameId:targetId,activeGameUntilMs:now+tableLeaseMs},{merge:true});
   }
   // This phone's inbox address, kept for its friends' invitations.
+  // With what the player wears (the game's HUB.md, "Numbers and names"), for friend search, friends' lists and random
+  // invitations. Builds that send no look keep what is there.
   const playerRegistration=(me,now)=>({inbox:inboxOf(data.playerKey),nickname:me.nickname,nicknameKey:nicknameKey(me.nickname),
     platform:me.platform,seenMs:now,expireAt:Timestamp.fromMillis(now+playerKeepMs),
-    ...(me.profile ? {profile:me.profile} : {})});
+    ...(me.profile ? {profile:me.profile} : {}),
+    ...(me.look ? {badge:lookEntry(me.look).badge ?? FieldValue.delete(),
+      nameColor:lookEntry(me.look).nameColor ?? FieldValue.delete()} : {})});
   const register=me=>playerRef(player).set(playerRegistration(me,Date.now()),{merge:true});
   // The dictionary for this request: the built list with StageAdmin's allow and deny lists on top.
   let wordCheck=null;
@@ -488,8 +492,13 @@ export const table=onCall({region:'europe-west1',maxInstances:10,memory:'512MiB'
     const priority={available:0,full:1,playing:2};
     listed.sort((a,b)=>priority[status(a)]-priority[status(b)] || b.createdMs-a.createdMs);
     const visible=listed.slice(0,lobbyRoomsLimit);
+    const hostSeat=game=>game.seats.find(s=>s.id===game.host);
+    const hostLook=game=>{
+      const look=lookEntry(hostSeat(game)?.look);
+      return {...(look.badge ? {hostBadge:look.badge} : {}),...(look.nameColor ? {hostNameColor:look.nameColor} : {})};
+    };
     const allRooms=visible.map(game=>({
-      gameId:game.id,host:game.seats.find(s=>s.id===game.host)?.nickname ?? 'שחקן',
+      gameId:game.id,host:hostSeat(game)?.nickname ?? 'שחקן',...hostLook(game),
       seats:game.seats.filter(s=>!s.left).length,maxPlayers:maxSeats(game),
       bots:game.seats.filter(s=>s.bot && !s.left).length,
       stake:game.settings.stake ?? 0,rackSize:game.settings.rackSize,
@@ -562,6 +571,8 @@ export const table=onCall({region:'europe-west1',maxInstances:10,memory:'512MiB'
       catch(e) { throw new HttpsError('invalid-argument',e.message); }
       me.nickname=await boardNickname(env,boardId,me.nickname);
       me.profile=profileOf(me.platform);
+      const look=submittedLook(data.look);
+      if(look)me.look=look;
     }
     return reply(await runTx(async tx=>{
       const old=await tx.get(ref);
@@ -590,7 +601,7 @@ export const table=onCall({region:'europe-west1',maxInstances:10,memory:'512MiB'
   case 'findFriends': {
     const discoverable=doc=>doc.id!==player && doc.get('profile')!==boardId &&
       !!doc.get('inbox') && !!doc.get('nickname');
-    const result=doc=>({id:doc.id,nickname:doc.get('nickname')});
+    const result=doc=>({id:doc.id,nickname:doc.get('nickname'),...lookEntry(doc.data())});
     const relationships=async()=>{
       const inbox=await root.collection('inboxes').doc(inboxOf(data.playerKey)).get();
       return new Set([...(inbox.get('friends') ?? []).map(friend=>friend.id),
@@ -636,7 +647,9 @@ export const table=onCall({region:'europe-west1',maxInstances:10,memory:'512MiB'
     const now=Date.now();
     // `profiles`: each friend's card, when their app has said (the game's ACHIEVEMENTS.md, 4.2).
     const profiles=Object.fromEntries(docs.filter(doc=>typeof doc.get('profile')==='string').map(doc=>[doc.id,doc.get('profile')]));
-    return reply({online:docs.filter(doc=>onlineByLease(doc.data(),now)).map(doc=>doc.id),profiles});
+    // `looks`: what each friend wears now, for their name in the list (the game's HUB.md).
+    const looks=Object.fromEntries(docs.map(doc=>[doc.id,lookEntry(doc.data())]).filter(([,look])=>Object.keys(look).length));
+    return reply({online:docs.filter(doc=>onlineByLease(doc.data(),now)).map(doc=>doc.id),profiles,looks});
   }
 
   // New clients renew only the table they actually have on screen. An old client has no leaseManaged seat;
@@ -1309,7 +1322,7 @@ export const table=onCall({region:'europe-west1',maxInstances:10,memory:'512MiB'
           from:me.nickname,...lookEntry(me.look),players:humans,maxPlayers:maxSeats(game),stake:game.settings.stake ?? 0,
           sentMs:now,expiresMs},
         updatedMs:now,expireAt:FieldValue.delete()},{merge:true});
-        return {slot:slotId,nickname:names.get(p.id),status:'pending',sentMs:now,expiresMs};
+        return {slot:slotId,nickname:names.get(p.id),...lookEntry(p),status:'pending',sentMs:now,expiresMs};
       });
       if(slot) {
         if(!sent.length)throw new HttpsError('failed-precondition','nobody');
