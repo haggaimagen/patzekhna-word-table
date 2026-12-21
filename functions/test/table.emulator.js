@@ -43,6 +43,44 @@ const spell=(word,used)=>[...word].map(l=>{
   return t.id;
 });
 
+test('lobby chat publishes only presets from seated players and ends when play starts',{timeout:15_000},async()=>{
+  const host=player(lobbyKey('chat-host'),'מארח');
+  const guest=player(lobbyKey('chat-guest'),'אורח');
+  const outsider=player(lobbyKey('chat-outsider'),'צופה');
+  const {gameId,code}=await table(host,'create');
+  const send=(who,phrase)=>table(who,'lobbyChat',{gameId,phrase});
+  await table(guest,'join',{code});
+  await ready(guest,gameId);
+
+  await fails(send(guest,'free text'),'invalid-argument','Invalid lobby phrase');
+  await fails(send(outsider,'getReady'),'permission-denied');
+  const ref=db.doc(`tables/${env}/games/${gameId}`);
+  let stopListening;
+  const messages=new Promise((resolve,reject)=>{
+    stopListening=ref.onSnapshot(snapshot=>{
+      const seats=snapshot.get('seats');
+      if(seats?.every(seat=>seat.lobbyChat))resolve(seats);
+    },reject);
+  });
+  try {
+    const [[hello,goodbye],seats]=await Promise.all([
+      Promise.all([send(host,'niceToSeeYou'),send(guest,'seeYouSoon')]),
+      messages,
+    ]);
+    await fails(send(host,'getReady'),'resource-exhausted','lobby-chat-cooldown');
+    assert.deepEqual(seats.map(s=>s.lobbyChat),[
+      {phrase:'niceToSeeYou',sentMs:hello.sentMs},
+      {phrase:'seeYouSoon',sentMs:goodbye.sentMs},
+    ]);
+    assert.equal(seats[1].ready,true);
+  } finally {
+    stopListening?.();
+  }
+  await startNow(host,guest,gameId);
+  assert.ok((await game(gameId)).seats.every(seat=>seat.lobbyChat===undefined));
+  await fails(send(guest,'getReady'),'failed-precondition','not-playing');
+});
+
 test('public discovery, visitor leases and room visibility follow the waiting room',async()=>{
   const host=player(lobbyKey('host'),'מארח'), guest=player(lobbyKey('guest'),'אורח'), watcher=player(lobbyKey('watcher'),'צופה');
   const hostSession='a'.repeat(32), guestSession='b'.repeat(32);

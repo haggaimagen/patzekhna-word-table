@@ -29,7 +29,9 @@ const actions=['create','join','settings','ready','start','draft','play','draw',
   'presence','friendPresence','findFriends',
   'ask','vote','settle','requestFriend','answerFriendRequest','removeFriend','inviteFriend','addBot','removeBot','botLevel','kick',
   'browseLobby','lobbyPresence','joinPublic','tablePulse',
-  'inviteRandom','answerRandom','randomSetting','gamesToday'];
+  'inviteRandom','answerRandom','randomSetting','gamesToday','lobbyChat'];
+const lobbyPhrases=new Set(['niceToSeeYou','getReady','seeYouSoon']);
+const lobbyChatCooldownMs=3_000;
 // "The table has moved on", not a bad request: the app drops the move and follows the table.
 const stale=['stale','not-your-turn','not-playing','voting','starting'];
 
@@ -744,6 +746,25 @@ export const table=onCall({region:'europe-west1',maxInstances:10,memory:'512MiB'
     }));
   }
 
+  case 'lobbyChat': {
+    if(!lobbyPhrases.has(data.phrase))throw new HttpsError('invalid-argument','Invalid lobby phrase');
+    const ref=gameRef();
+    return reply(await runTx(async tx=>{
+      const t=await load(tx,ref);
+      const me=mine(t);
+      const sender=t.game.seats[me];
+      if(sender.bot || sender.left || sender.dropped)throw new HttpsError('permission-denied','Not your table');
+      if(t.game.state!=='lobby')refuse('not-playing');
+      const sentMs=Date.now();
+      if(sentMs-(sender.lobbyChat?.sentMs ?? 0)<lobbyChatCooldownMs)
+        throw new HttpsError('resource-exhausted','lobby-chat-cooldown');
+      const message={phrase:data.phrase,sentMs};
+      const seats=t.game.seats.map((s,i)=>i===me ? {...s,lobbyChat:message} : s);
+      tx.update(ref,{seats,...stamp()});
+      return message;
+    }));
+  }
+
   case 'start': {
     const ref=gameRef();
     const tuning=await tuningFor(db,env);
@@ -769,7 +790,7 @@ export const table=onCall({region:'europe-west1',maxInstances:10,memory:'512MiB'
       game.botTable=botTable;
       game.price=price;
       game.colors=paint(game.settings.colors ?? 1);
-      game.seats=game.seats.map((s,i)=>({...s,count:hands[i].length}));
+      game.seats=game.seats.map(({lobbyChat,...s},i)=>({...s,count:hands[i].length}));
       game.pool=pool.length;
       game.turn={number:1,seat:first,startedMs:now+tableRules.startDelayMs,
         endsAt:now+tableRules.startDelayMs+game.settings.turnSeconds*1000};
