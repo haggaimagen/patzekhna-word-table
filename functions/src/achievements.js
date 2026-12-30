@@ -6,8 +6,9 @@
 import {createHash} from 'node:crypto';
 
 export const tierNames=['bronze','silver','gold','platinum','special'];
-export const groups=['stages','weekly','allTime','daily','riddle','duel','table','special','challenges'];
-// One achievement in each of these earns "בכל המשחקים" (metric `modes`).
+export const groups=['stages','weekly','allTime','daily','riddle','duel','table','vocab','special','challenges'];
+// One achievement in each of these earns "בכל המשחקים" (metric `modes`). טריוויה עברית (`vocab`) joins when its families are
+// switched on: adding it raises this achievement's first tier for everyone who doesn't hold it yet (VOCAB.md).
 export const modeGroups=['stages','daily','riddle','duel','table'];
 // What the server counts. `below`: met when the value is at most the threshold (a time), not at least.
 export const metrics={
@@ -17,12 +18,15 @@ export const metrics={
   dailySolved:{},dailyRun:{},dailyBestMs:{below:true},dailyFirst:{},dailyClean:{},
   riddleSolved:{},riddleWinner:{},
   duelWins:{},duelRun:{},tableWins:{},tableGames:{},
+  vocabStages:{},vocabFlawless:{},vocabBest:{},vocabTop10:{},vocabPodium:{},vocabChampion:{},vocabRun:{},
   pioneer:{},modes:{},weeklyChallenges:{}
 };
 
 const ladder=(...ats)=>ats.map((at,i)=>({at,tier:ats.length===3 ? ['bronze','silver','gold'][i] : tierNames[i]}));
 const once=tier=>[{at:1,tier}];
 const family=(id,metric,group,name,emoji,about,tiers)=>({id,metric,group,name,emoji,about,tiers,active:true});
+// Added switched off: the server counts the metric meanwhile, nobody is awarded it and the apps don't show it.
+const off=(...args)=>({...family(...args),active:false});
 
 // The launch set (ACHIEVEMENTS.md, section 3). StageAdmin publishes an edited copy in GameTuning `achievements`.
 export const defaultFamilies=[
@@ -40,7 +44,7 @@ export const defaultFamilies=[
   family('daysOnTop','daysOnTop','allTime','ימים בפסגה','🌟','ימים במקום הראשון של כל הזמנים',
     [{at:7,tier:'silver'},{at:30,tier:'gold'},{at:100,tier:'platinum'}]),
   family('dailySolved','dailySolved','daily','חידה ביום','🗓️','חידות יומיות שנפתרו',ladder(1,10,50,150)),
-  family('dailyStreak','dailyRun','daily','רצף יומי','📆','ימים ברצף עם החידה היומית',ladder(3,7,30,100)),
+  family('dailyStreak','dailyRun','daily','חידות יומיות ברצף','📆','כל חידה יומית שיוצאת, בלי לפספס אף אחת',ladder(3,7,30,100)),
   family('dailyFast','dailyBestMs','daily','כמו ברק','⚡','החידה היומית נפתרה מהר, כולל קנסות',ladder(90_000,45_000,20_000)),
   family('dailyFirst','dailyFirst','daily','ראשונים בחידה','🥇','ימים במקום הראשון בחידה היומית',ladder(1,5,25)),
   family('dailyClean','dailyClean','daily','בלי טעויות','✨','חידות יומיות בלי טעות ובלי רמז',ladder(10,50,150)),
@@ -50,6 +54,18 @@ export const defaultFamilies=[
   family('duelStreak','duelRun','duel','רצף ניצחונות','💥','ניצחונות ברצף על שחקנים אמיתיים',ladder(3,5,10)),
   family('tableWins','tableWins','table','ניצחונות ברמילים','🃏','משחקים שנוצחו מול אנשים',ladder(1,10,50,200)),
   family('tableGames','tableGames','table','ליד השולחן','🪑','משחקים מול אנשים ששוחקו עד הסוף',ladder(10,50,200)),
+  // טריוויה עברית (the iOS repo's VOCAB.md): switched off until their artwork is in.
+  off('vocabStages','vocabStages','vocab','טריוויה עברית','📚','שלבים שעברו בטריוויה העברית',ladder(10,50,200,500)),
+  off('vocabFlawless','vocabFlawless','vocab','בלי טעות אחת','✨','שלבים בטריוויה העברית בלי טעות ובלי שהזמן נגמר',
+    ladder(10,50,150,400)),
+  off('vocabClimb','vocabBest','vocab','טיפוס שבועי','🧗','הכי הרבה שלבים בטריוויה העברית בשבוע אחד',ladder(10,25,50,100)),
+  off('vocabTop10','vocabTop10','vocab','בעשירייה של המילים','🔟','שבועות שהסתיימו בעשירייה הראשונה של הטריוויה העברית',
+    ladder(1,5,20)),
+  off('vocabPodium','vocabPodium','vocab','פודיום המילים','🏅','שבועות שהסתיימו בשלושת המקומות הראשונים של הטריוויה העברית',
+    ladder(1,5,20)),
+  off('vocabChampion','vocabChampion','vocab','אלוף הטריוויה העברית','👑','שבועות שהסתיימו במקום הראשון של הטריוויה העברית',
+    ladder(1,3,10,25)),
+  off('vocabWeeks','vocabRun','vocab','מילים בכל שבוע','🔥','שבועות ברצף עם שלב אחד לפחות בטריוויה העברית',ladder(4,12,26,52)),
   family('pioneer','pioneer','special','מהראשונים','🌱','שיחקו לפני שההישגים יצאו לאוויר',once('special')),
   family('allRounder','modes','special','בכל המשחקים','🌈','הישג בכל אחד מהמשחקים',once('gold')),
   family('weeklyChallenges','weeklyChallenges','challenges','אתגר השבוע','🎯','אתגרים שבועיים שהושלמו',ladder(1,5,15,40))
@@ -60,7 +76,7 @@ defaultFamilies.find(f=>f.id==='allRounder').tiers[0].at=modeGroups.length;
 // The weekly pool when StageAdmin has published none. No board places: a weekly challenge is within reach of anyone
 // who plays that week (ACHIEVEMENTS.md 13.2).
 export const defaultPool=[
-  {id:'daily-5',emoji:'🗓️',weight:1,goal:{type:'daily',target:5,label:'5 חידות יומיות'}},
+  {id:'daily-3',emoji:'🗓️',weight:1,goal:{type:'daily',target:3,label:'3 חידות יומיות'}},
   {id:'stages-4',emoji:'🧩',weight:1,goal:{type:'stages',target:4,label:'4 שלבים'}},
   {id:'perfect-2',emoji:'🎯',weight:1,goal:{type:'stages',target:2,perfect:true,label:'2 שלבים בלי רמזים'}},
   {id:'wins-3',emoji:'⚔️',weight:1,goal:{type:'wins',target:3,game:'any',label:'3 ניצחונות ב־1 על 1 או ברמילים'}}
@@ -181,6 +197,14 @@ export function weeklyChallenge(settings,week) {
 }
 
 // Places with ties sharing: rows sorted best first; `key` is what is compared.
+// The daily puzzle before `date` in the catalog, or null: a run of dailies is puzzles in a row, not days in a row,
+// because puzzles don't come every day (every other day since October 2026).
+export function previousPuzzle(dates,date) {
+  let previous=null;
+  for(const d of dates ?? [])if(typeof d==='string' && d<date && (!previous || d>previous))previous=d;
+  return previous;
+}
+
 export function ranked(rows,key) {
   return rows.map(row=>({row,place:1+rows.filter(other=>key(other)!==key(row) && rows.indexOf(other)<rows.indexOf(row)).length}));
 }
@@ -241,6 +265,10 @@ function applyOne(p,ev,now,challenges,earned) {
     if(typeof ev.nickname==='string' && ev.nickname)p.nickname=ev.nickname;
     if(ev.look && typeof ev.look==='object')p.look={...(ev.look.badge ? {badge:ev.look.badge} : {}),
       ...(ev.look.nameColor ? {nameColor:ev.look.nameColor} : {})};
+    // The stage the boards show ("שלב 38"), the highest one seen: what another player's card shows until that
+    // player's phone sends its history ("0 שלבים" otherwise, simulator run 2026-12-02). Display only; it earns nothing.
+    if(Number.isSafeInteger(ev.stageReached) && ev.stageReached>0 && ev.stageReached>(p.best.stageReached ?? 0))
+      p.best.stageReached=ev.stageReached;
     return;
   case 'stage': {
     if(ev.skipped)return;
@@ -284,7 +312,10 @@ function applyOne(p,ev,now,challenges,earned) {
     if(Number.isSafeInteger(ev.totalMs) && ev.totalMs>0 && (!p.c.dailyBestMs || ev.totalMs<p.c.dailyBestMs))p.c.dailyBestMs=ev.totalMs;
     const last=p.run.dailyLast;
     if(!last || ev.date>last) {
-      p.run.daily=last && ev.date===addDays(last,1) ? (p.run.daily ?? 0)+1 : 1;
+      // The run goes on when the last solve was the puzzle just before this one (`prev`, from the catalog), or the
+      // day before when the caller sent no `prev`.
+      const next=!!last && (ev.date===addDays(last,1) || (typeof ev.prev==='string' && ev.prev===last));
+      p.run.daily=next ? (p.run.daily ?? 0)+1 : 1;
       p.run.dailyLast=ev.date;
       raise(p,'dailyRun',p.run.daily);
     }
@@ -293,6 +324,20 @@ function applyOne(p,ev,now,challenges,earned) {
   case 'riddleSolved':
     add(p,'riddleSolved');
     return;
+  // A stage of טריוויה עברית passed (VOCAB.md): `weekStage` is the stage reached this week, so the best week is a high
+  // mark; a run is weeks in a row with a stage passed, as `boardRun` is.
+  case 'vocabPassed': {
+    add(p,'vocabStages');
+    if(ev.flawless===true)add(p,'vocabFlawless');
+    if(Number.isSafeInteger(ev.weekStage))raise(p,'vocabBest',ev.weekStage);
+    const last=p.run.vocabLastWeek;
+    if(typeof ev.week==='string' && (!last || ev.week>last)) {
+      p.run.vocab=last && ev.week===addDays(last,7) ? (p.run.vocab ?? 0)+1 : 1;
+      p.run.vocabLastWeek=ev.week;
+      raise(p,'vocabRun',p.run.vocab);
+    }
+    break;
+  }
   // A settled place on a board: `key` (the week, the day or the riddle) is counted once per board.
   case 'place': {
     const seen=p.settled[ev.board] ?? [];
@@ -307,6 +352,10 @@ function applyOne(p,ev,now,challenges,earned) {
       if(ev.place===1)add(p,'dailyFirst');
     } else if(ev.board==='riddle') {
       if(ev.place===1)add(p,'riddleWinner');
+    } else if(ev.board==='vocab') {
+      if(ev.place<=10)add(p,'vocabTop10');
+      if(ev.place<=3)add(p,'vocabPodium');
+      if(ev.place===1)add(p,'vocabChampion');
     } else if(ev.board==='allTime') {
       if(ev.place<=10)add(p,'allTimeTop10');
       if(ev.place===1)add(p,'daysOnTop');

@@ -878,3 +878,31 @@ test('looks: friend search, friends and public rooms carry what each player wear
   await register(owl);
   assert.equal((await table(plain,'findFriends',{query:'Owl Look'})).players[0].nameColor,'name-sea');
 });
+
+test('a finished game between people goes on both cards once; an older iPhone seat earns nothing',async()=>{
+  const board='5e'.repeat(32);
+  const a={...player('6f'.repeat(32),'צבי'),profileKey:board}, b={...player('7a'.repeat(32),'איל'),platform:'android'};
+  const made=await table(a,'create',{rackSize:12});
+  await table(b,'join',{code:made.code});
+  await startNow(a,b,made.gameId);
+  await table(b,'leave',{gameId:made.gameId});
+  const g=await game(made.gameId);
+  assert.equal(g.state,'finished');
+  assert.equal(g.achievementsCredited,true);
+  assert.deepEqual(g.seats.map(s=>s.profile),[id(board),id(b.playerKey)]);
+  const card=async k=>(await db.doc(`profiles/${env}/players/${id(k)}`).get()).data();
+  const winner=await card(board);
+  assert.deepEqual([winner.c.tableWins,winner.c.tableGames],[1,1]);
+  assert.deepEqual(g.achievements[id(a.playerKey)].map(e=>e.id),['tableWins'],'written under the seat id for the phone');
+  const leaver=await card(b.playerKey);
+  assert.equal(leaver?.c?.tableGames,undefined,'a player who left has not played to the end');
+  await table(a,'again',{gameId:made.gameId});
+  assert.equal((await card(board)).c.tableWins,1,'credited once');
+  // The lobby says whose card each person is.
+  const old=player('8b'.repeat(32),'יען');
+  await table(old,'lobbyPresence',{mode:'open',session:'c'.repeat(32)});
+  await table(b,'lobbyPresence',{mode:'open',session:'d'.repeat(32)});
+  const seen=(await table(a,'browseLobby')).players;
+  assert.equal(seen.find(p=>p.nickname==='איל')?.profile,id(b.playerKey));
+  assert.equal(seen.find(p=>p.nickname==='יען')?.profile,null);
+});
