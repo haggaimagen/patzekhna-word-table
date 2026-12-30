@@ -69,25 +69,27 @@ export async function sweepGame(db,env,ref) {
   });
 }
 
-export const sweepTables=onSchedule({schedule:'every 1 minutes',region:'europe-west1',
+export async function sweepEnvironment(db,env) {
+  const games=db.collection('tables').doc(env).collection('games');
+  let cursor=null;
+  do {
+    let query=games.where('state','in',['lobby','playing']).limit(200);
+    if(cursor)query=query.startAfter(cursor);
+    const page=await query.get();
+    for(const doc of page.docs) {
+      const game=doc.data(),now=Date.now();
+      if((game.state==='lobby' && game.expiresMs>now && !game.seats?.some(seat=>expiredSeat(seat,now))) ||
+         (game.state==='playing' && !staleTurn(game,now) && !game.seats?.some(seat=>expiredSeat(seat,now))))continue;
+      try { await sweepGame(db,env,doc.ref); }
+      catch(error) { console.error('table sweep failed',env,doc.id,error); }
+    }
+    cursor=page.docs.at(-1) ?? null;
+    if(page.empty || page.size<200)break;
+  } while(cursor);
+}
+
+export const sweepTables=onSchedule({schedule:'every 2 minutes',region:'europe-west1',
   memory:'512MiB',maxInstances:1,timeoutSeconds:540},async()=>{
   const db=getFirestore();
-  for(const env of ['development','production'])for(const state of ['lobby','playing']) {
-    const games=db.collection('tables').doc(env).collection('games');
-    let cursor=null;
-    do {
-      let query=games.where('state','==',state).limit(200);
-      if(cursor)query=query.startAfter(cursor);
-      const page=await query.get();
-      for(const doc of page.docs) {
-        const game=doc.data(),now=Date.now();
-        if((state==='lobby' && game.expiresMs>now && !game.seats?.some(seat=>expiredSeat(seat,now))) ||
-           (state==='playing' && !staleTurn(game,now) && !game.seats?.some(seat=>expiredSeat(seat,now))))continue;
-        try { await sweepGame(db,env,doc.ref); }
-        catch(error) { console.error('table sweep failed',env,doc.id,error); }
-      }
-      cursor=page.docs.at(-1) ?? null;
-      if(page.empty || page.size<200)break;
-    } while(cursor);
-  }
+  for(const env of ['development','production'])await sweepEnvironment(db,env);
 });

@@ -9,7 +9,7 @@ import {initializeApp as adminApp,deleteApp as deleteAdminApp} from 'firebase-ad
 import {getFirestore} from 'firebase-admin/firestore';
 import {TILES} from '../src/table.js';
 import {inboxOf} from '../src/tableCallable.js';
-import {sweepGame} from '../src/tableSweep.js';
+import {sweepEnvironment,sweepGame} from '../src/tableSweep.js';
 
 if(!process.env.FIRESTORE_EMULATOR_HOST)throw Error('Emulator endpoints are required');
 const admin=adminApp({projectId:'patzekhna'},'table-integration');
@@ -565,6 +565,56 @@ test('friends: presence follows the foreground session and expires without a clo
   await db.doc(`tables/${env}/players/${bId}`).update({onlineUntilMs:Date.now()-1});
   assert.deepEqual(await online(),[],'a crashed phone goes offline when its lease ends');
   await fails(table(a,'friendPresence',{friends:['bad']}),'invalid-argument');
+});
+
+test('a pulse writes only near the end of its lease, or when it says something new',async()=>{
+  const who=player(lobbyKey('quiet-pulse'),'שקט'), session='4'.repeat(32);
+  const ref=db.doc(`tables/${env}/players/${id(who.playerKey)}`);
+  const at=async()=>(await ref.get()).updateTime.toMillis();
+  const app={session,randomInvites:1,balance:100};
+  await table(who,'presence',{mode:'open',...app});
+  await table(who,'lobbyPresence',{mode:'open',session});
+  const opened=await at();
+  assert.equal((await table(who,'presence',{mode:'pulse',...app})).online,true);
+  assert.equal((await table(who,'lobbyPresence',{mode:'pulse',session})).online,true);
+  assert.equal(await at(),opened,'both leases are fresh, so nothing is written');
+  await table(who,'presence',{mode:'pulse',...app,busy:true});
+  assert.equal((await ref.get()).get('randomBusy'),true,'a busy player is marked at once');
+  await table(who,'presence',{mode:'pulse',...app,busy:true,balance:60});
+  assert.equal((await ref.get()).get('balance'),60);
+  const soon=Date.now()+60_000;
+  await ref.update({onlineUntilMs:soon,lobbyUntilMs:soon});
+  await table(who,'presence',{mode:'pulse',...app,busy:true,balance:60});
+  await table(who,'lobbyPresence',{mode:'pulse',session});
+  const renewed=(await ref.get()).data();
+  assert.ok(renewed.onlineUntilMs>soon && renewed.lobbyUntilMs>soon,'a lease past its middle is renewed');
+  await table(who,'presence',{mode:'close',session});
+  await table(who,'lobbyPresence',{mode:'close',session});
+  const closed=(await ref.get()).data();
+  assert.deepEqual([closed.onlineUntilMs,closed.lobbyUntilMs],[0,0],'leaving the app takes effect at once');
+});
+
+test('one sweep closes the expired waiting rooms, across pages, and leaves the other tables',async()=>{
+  const where='sweep-test', games=db.collection(`tables/${where}/games`);
+  await db.recursiveDelete(db.doc(`tables/${where}`));
+  const now=Date.now(), hour=60*60_000;
+  const seat=name=>({id:name,nickname:name,ready:true});
+  const lobby={state:'lobby',code:'AAAA',host:'a',seats:[seat('a')],discoverable:true};
+  const playing={state:'playing',code:'BBBB',host:'a',seats:[seat('a'),seat('b')],log:[],settings:{turnSeconds:60}};
+  await games.doc('old-lobby').set({...lobby,expiresMs:now-1});
+  await games.doc('open-lobby').set({...lobby,expiresMs:now+hour});
+  await games.doc('live').set({...playing,turn:{number:1,seat:0,endsAt:now+60_000}});
+  await games.doc('done').set({...playing,state:'finished',turn:{number:1,seat:0,endsAt:now-hour}});
+  // A page is 200 documents: more waiting rooms than that, so the sweep reads a second page.
+  const batch=db.batch();
+  for(let i=0;i<205;i++)batch.set(games.doc(`m${String(i).padStart(3,'0')}`),{...lobby,expiresMs:now+hour});
+  await batch.commit();
+  await games.doc('zz-old').set({...lobby,expiresMs:now-1});
+  await sweepEnvironment(db,where);
+  const state=async name=>(await games.doc(name).get()).get('state');
+  assert.deepEqual(await Promise.all(['old-lobby','zz-old','open-lobby','live','done','m000'].map(state)),
+    ['cancelled','cancelled','lobby','playing','finished','lobby']);
+  await db.recursiveDelete(db.doc(`tables/${where}`));
 });
 
 test('statistics: one document a day, aggregated, with no player in it',async()=>{

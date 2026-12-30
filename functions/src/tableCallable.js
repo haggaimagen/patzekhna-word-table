@@ -19,7 +19,7 @@ import {dictionaryVersion,withLists,listsFor} from './dictionary.js';
 import {statsDay,newTally,statsKey} from './stats.js';
 import {botRules,validLevel,thinkMs,findMove,isBotTable,botSeat,botReveal} from './bots.js';
 import {tableLeaseMs,visibleRoom,expiredSeat,finishTable} from './tableLifecycle.js';
-import {onlineByLease,onlinePlayers} from './presence.js';
+import {onlineByLease,onlinePlayers,presenceLeaseMs,recordChanged,renewDue} from './presence.js';
 import {submittedLook,lookEntry} from './look.js';
 import {recordAchievements} from './achievementsStore.js';
 import {randomRules,answers,validSlot,validInvite,ineligible,afterSent,afterAccepted,settledRow,pendingRows,freeSeats,
@@ -63,7 +63,6 @@ const friendRules={perMinute:10,kept:20};
 const friendSearchLimit=20;
 const validPlayerKey=key=>typeof key==='string' && /^[0-9a-f]{64}$/.test(key);
 const publicPlayerId=key=>createHash('sha256').update(key).digest('hex');
-const presenceLeaseMs=45_000;
 const lobbyRoomsLimit=40;
 const lobbyVisitorsLimit=40;
 
@@ -556,7 +555,7 @@ export const table=onCall({region:'europe-west1',maxInstances:10,memory:'512MiB'
         return {online:false};
       }
       if(old.get('lobbySession')!==data.session || closed.includes(data.session))return {online:false};
-      tx.update(ref,{lobbyUntilMs:now+presenceLeaseMs});
+      if(renewDue(old.get('lobbyUntilMs'),now))tx.update(ref,{lobbyUntilMs:now+presenceLeaseMs});
       return {online:true};
     }));
   }
@@ -600,7 +599,9 @@ export const table=onCall({region:'europe-west1',maxInstances:10,memory:'512MiB'
       }
       if(old.get('presenceSession')!==data.session || closed.includes(data.session))
         return {online:false};
-      tx.update(ref,{...(me ? playerRegistration(me,now) : {}),onlineUntilMs:now+presenceLeaseMs,...random});
+      const said={...(me ? playerRegistration(me,now) : {}),...random};
+      if(renewDue(old.get('onlineUntilMs'),now) || recordChanged(old.data(),said))
+        tx.update(ref,{...said,onlineUntilMs:now+presenceLeaseMs});
       return {online:true};
     }));
   }

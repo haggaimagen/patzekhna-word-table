@@ -41,7 +41,7 @@ started rooms carry disabled statuses. `players` lists active browsers as
 available and players seated in visible public rooms as busy, with
 available players first. The older `rooms` and `visitors` fields still return
 only joinable rooms and browser nicknames for existing app builds.
-`lobbyPresence` maintains those visitors with a 45-second lease. `joinPublic`
+`lobbyPresence` maintains those visitors with a 150-second lease. `joinPublic`
 claims a seat transactionally, with the same capacity and start checks used by
 code joins. Private, expired, finished, and host-offline available rooms are hidden.
 Rematches begin private. The `discoverable ASC, createdMs DESC` Firestore index
@@ -103,7 +103,7 @@ followed by their device key: only their own phone can work out that address.
 - The server keeps which inbox belongs to which player id in `tables/{env}/players/{id}`, which no client reads. It writes it whenever the player opens or joins a table.
 - `requestFriend {gameId, friend}` sends a request only to a human player at the caller's table. The receiver sees it in-app and gets a push notification; on iOS the push also wakes the app in the background (`content-available`), so the app icon's number counts the request. `answerFriendRequest {requestId, answer}` approves or declines; approval writes the friendship to both inboxes. `removeFriend {friend}` revokes it for both players.
 - `inviteFriend {gameId, friend}` requires that approved friendship on both sides. It adds the lobby invitation (code, sender, expiry) to the friend's inbox, at most 10 a minute per sender, and sends a push. The apps suppress the OS invite alert in the foreground and show the existing inbox banner. A tap while offline opens the table link directly.
-- `presence {mode, session}` publishes an app-wide foreground lease: `open` registers the player, `pulse` renews it, and `close` clears it on background. A lost close expires after 45 seconds. `friendPresence {friends}` returns only the IDs currently online; the apps check while the friend list or lobby is visible.
+- `presence {mode, session}` publishes an app-wide foreground lease: `open` registers the player, `pulse` renews it, and `close` clears it on background. A pulse is written only once half the 150-second lease has passed, or when it changes something (`src/presence.js`), so a lost close expires after at most 150 seconds. `friendPresence {friends}` returns only the IDs currently online; the apps check while the friend list or lobby is visible.
 
 **What players wear.** Calls that seat a player or open the lobby lease may carry `look: {badge, nameColor}` (cosmetic
 ids, slugs of up to 40 characters; `src/look.js`). It is kept on the seat and as the player's `lobbyLook`, and
@@ -235,7 +235,7 @@ and its code; a player's inbox record keeps for a year. A Firestore TTL policy o
 
 New clients send `tablePulse` while a table is on screen. Its human seat has a
 five-minute lease; backgrounding stops renewal but allows a brief return. The
-`sweepTables` scheduled function runs each minute, drops expired seats, closes an
+`sweepTables` scheduled function runs every two minutes, drops expired seats, closes an
 empty lobby, and finishes a game when no humans remain. Older clients have no
 table lease: a turn stalled for ten minutes is hidden from lobby browsing and
 finished by the sweep. A full waiting room also requires an online host to stay
